@@ -110,21 +110,13 @@ public class ChargingControlController extends LineageHealthFeature {
 
         mCurrentProvider = getProviderForMode(getMode());
         if (mCurrentProvider == null) {
-            if (mLimit.isSupported()) {
-                mCurrentProvider = mLimit;
-            } else if (mToggle.isSupported()) {
-                mCurrentProvider = mToggle;
-            } else if (mDeadline.isSupported()) {
-                mCurrentProvider = mDeadline;
-            } else {
-                Log.wtf(TAG, "No charging control provider is supported");
-            }
+            Log.w(TAG, "No charging control provider is supported");
         }
     }
 
     @Override
     public boolean isSupported() {
-        return mChargingControl != null;
+        return mChargingControl != null && mCurrentProvider != null;
     }
 
     public boolean isEnabled() {
@@ -138,28 +130,67 @@ public class ChargingControlController extends LineageHealthFeature {
     }
 
     public int getMode() {
-        return LineageSettings.System.getInt(mContentResolver,
-                LineageSettings.System.CHARGING_CONTROL_MODE,
-                mDefaultMode);
+        int mode = LineageSettings.System.getInt(mContentResolver,
+                LineageSettings.System.CHARGING_CONTROL_MODE, mDefaultMode);
+        return migrateUnsupportedMode(mode);
+    }
+
+    // A saved or overlaid timed mode is unusable without a real deadline provider.
+    // Persist the fallback so future reads and the UI see the same effective mode.
+    private int migrateUnsupportedMode(int mode) {
+        if (isModeSupported(mode)) {
+            return mode;
+        }
+        int fallback = isModeSupported(MODE_LIMIT) ? MODE_LIMIT
+                : isModeSupported(mDefaultMode) ? mDefaultMode
+                : isModeSupported(MODE_AUTO) ? MODE_AUTO : MODE_NONE;
+        if (fallback != MODE_NONE) {
+            Log.w(TAG, "Unsupported charging control mode " + mode + ", migrating to "
+                    + fallback);
+            putInt(LineageSettings.System.CHARGING_CONTROL_MODE, fallback);
+        }
+        return fallback;
+    }
+
+    public boolean isModeSupported(int mode) {
+        return getProviderForMode(mode) != null;
     }
 
     public boolean setMode(int mode) {
-        if (mode < MODE_NONE || mode > MODE_LIMIT) {
+        ChargingControlProvider provider = getProviderForMode(mode);
+        if (provider == null) {
             return false;
         }
-
-        mCurrentProvider = getProviderForMode(mode);
-
-        if (mCurrentProvider == null) {
-            return false;
+        switchProvider(provider);
+        if (mode != MODE_AUTO) {
+            unregisterAlarmReceiver();
         }
-
         putInt(LineageSettings.System.CHARGING_CONTROL_MODE, mode);
         return true;
     }
 
+    private void unregisterAlarmReceiver() {
+        if (mAlarmBroadcastReceiver != null) {
+            mContext.unregisterReceiver(mAlarmBroadcastReceiver);
+            mAlarmBroadcastReceiver = null;
+        }
+    }
+
+    private void switchProvider(ChargingControlProvider provider) {
+        if (mCurrentProvider == provider) {
+            return;
+        }
+        if (mCurrentProvider != null) {
+            // The previous provider may have left a deadline or charging limit active.
+            resetInternalState();
+            mCurrentProvider.disable();
+        }
+        unregisterAlarmReceiver();
+        mCurrentProvider = provider;
+    }
+
     ChargingControlProvider getProviderForMode(int mode) {
-        if (mode < MODE_NONE || mode > MODE_LIMIT) {
+        if (mChargingControl == null || mode <= MODE_NONE || mode > MODE_LIMIT) {
             return null;
         }
 
@@ -173,12 +204,6 @@ public class ChargingControlController extends LineageHealthFeature {
         } else if (mode == MODE_AUTO || mode == MODE_MANUAL) {
             if (mDeadline.isSupported()) {
                 return mDeadline;
-            }
-            if (mLimit.isSupported()) {
-                return mLimit;
-            }
-            if (mToggle.isSupported()) {
-                return mToggle;
             }
         }
 
@@ -231,7 +256,8 @@ public class ChargingControlController extends LineageHealthFeature {
     }
 
     public boolean reset() {
-        return setEnabled(mDefaultEnabled) && setMode(mDefaultMode) && setLimit(mDefaultLimit)
+        return setMode(migrateUnsupportedMode(mDefaultMode)) && setLimit(mDefaultLimit)
+                && setEnabled(mDefaultEnabled)
                 && setStartTime(mDefaultStartTime) && setTargetTime(mDefaultTargetTime);
     }
 
@@ -285,10 +311,14 @@ public class ChargingControlController extends LineageHealthFeature {
     }
 
     public boolean isChargingModeSupported(int mode) {
+        if (mChargingControl == null) {
+            return false;
+        }
         try {
-            return isSupported() && (mChargingControl.getSupportedMode() & mode) != 0;
+            return (mChargingControl.getSupportedMode() & mode) == mode;
         } catch (RemoteException e) {
-            throw new RuntimeException(e);
+            Log.e(TAG, "Unable to read charging control HAL modes", e);
+            return false;
         }
     }
 
@@ -430,6 +460,17 @@ public class ChargingControlController extends LineageHealthFeature {
         }
 
         int mode = getMode();
+        ChargingControlProvider provider = getProviderForMode(mode);
+        if (provider == null) {
+            mCurrentProvider.disable();
+            mChargingNotification.cancel();
+            unregisterAlarmReceiver();
+            return;
+        }
+        switchProvider(provider);
+        if (mode != MODE_AUTO) {
+            unregisterAlarmReceiver();
+        }
         int limit = getLimit();
 
         mCurrentProvider.enable();
@@ -440,7 +481,7 @@ public class ChargingControlController extends LineageHealthFeature {
             } else {
                 mChargingNotification.cancel();
             }
-        } else {
+        } else if (mode == MODE_AUTO || mode == MODE_MANUAL) {
             ChargeTime chargeTime = getChargeTime();
             if (chargeTime != null) {
                 if (mCurrentProvider.update(mBatteryPct, chargeTime.getStartTime(),
@@ -467,26 +508,8 @@ public class ChargingControlController extends LineageHealthFeature {
                 mContext.registerReceiver(mAlarmBroadcastReceiver, alarmChangedFilter);
             }
         } else {
-            if (mAlarmBroadcastReceiver != null) {
-                mContext.unregisterReceiver(mAlarmBroadcastReceiver);
-                mAlarmBroadcastReceiver = null;
-            }
+            unregisterAlarmReceiver();
         }
-    }
-
-    /**
-     * Whether the current charging control mode supports supports the mode.
-     * Available modes:
-     *     - ${@link lineageos.health.HealthInterface#MODE_AUTO}
-     *     - ${@link lineageos.health.HealthInterface#MODE_MANUAL}
-     *     - ${@link lineageos.health.HealthInterface#MODE_LIMIT}
-     */
-    private boolean isProvideSupportCCMode(int mode) {
-        if (mCurrentProvider == null) {
-            return false;
-        }
-
-        return mCurrentProvider.isChargingControlModeSupported(mode);
     }
 
     private void handleSettingChange() {
@@ -513,10 +536,15 @@ public class ChargingControlController extends LineageHealthFeature {
             }
         }
 
-        if (!isProvideSupportCCMode(mode)) {
-            Log.e(TAG, "Current provider does not support mode: " + mode
-                    + ", setting to default mode");
-            setMode(mDefaultMode);
+        // External setting writers can change the mode without using setMode().
+        // Reset the old provider before evaluating the new one.
+        ChargingControlProvider provider = getProviderForMode(mode);
+        if (provider == null) {
+            return;
+        }
+        switchProvider(provider);
+        if (mode != MODE_AUTO) {
+            unregisterAlarmReceiver();
         }
 
         // Reset internal states
