@@ -120,6 +120,11 @@ public class HealthInterfaceService extends LineageSystemService {
         }
 
         @Override
+        public boolean isChargingControlModeSupported(int mode) {
+            return mCCC.isModeSupported(mode);
+        }
+
+        @Override
         public int getChargingControlStartTime() {
             return mCCC.getStartTime();
         }
