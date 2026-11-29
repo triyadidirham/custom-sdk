@@ -57,7 +57,7 @@ public class Limit extends ChargingControlProvider {
         setChargingLimit(100);
     }
 
-    private boolean setChargingLimit(int targetPct) {
+    protected final boolean setChargingLimit(int targetPct) {
         try {
             if (mChargingControl.getChargingLimit().max != targetPct) {
                 ChargingLimitInfo limit = new ChargingLimitInfo();
