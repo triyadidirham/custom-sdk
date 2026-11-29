@@ -13,10 +13,11 @@ def source(path):
     return path.read_text()
 
 class ChargingControlCapabilitiesTest(unittest.TestCase):
-    def test_only_deadline_can_serve_timed_modes(self):
+    def test_deadline_or_opted_in_scheduled_limit_serves_timed_modes(self):
         controller = source(SDK / 'lineage/lib/main/java/org/lineageos/platform/internal/health/ChargingControlController.java')
         timed = controller.split('else if (mode == MODE_AUTO || mode == MODE_MANUAL) {', 1)[1].split('\n        }', 1)[0]
         self.assertIn('mDeadline.isSupported()', timed)
+        self.assertIn('mScheduledLimit.isSupported()', timed)
         self.assertNotIn('mLimit.isSupported()', timed)
         self.assertNotIn('mToggle.isSupported()', timed)
         self.assertIn('getProviderForMode(mode)', controller.split('public boolean isModeSupported(int mode)', 1)[1])
