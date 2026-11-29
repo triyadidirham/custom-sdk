@@ -33,6 +33,7 @@ import org.lineageos.platform.internal.R;
 import org.lineageos.platform.internal.health.ccprovider.ChargingControlProvider;
 import org.lineageos.platform.internal.health.ccprovider.Deadline;
 import org.lineageos.platform.internal.health.ccprovider.Limit;
+import org.lineageos.platform.internal.health.ccprovider.ScheduledLimit;
 import org.lineageos.platform.internal.health.ccprovider.Toggle;
 
 import vendor.lineage.health.IChargingControl;
@@ -75,6 +76,8 @@ public class ChargingControlController extends LineageHealthFeature {
     private ChargingControlProvider mCurrentProvider;
     private Deadline mDeadline;
     private Limit mLimit;
+    private ScheduledLimit mScheduledLimit;
+    private BroadcastReceiver mClockReceiver;
     private Toggle mToggle;
 
     public ChargingControlController(Context context, Handler handler) {
@@ -106,6 +109,8 @@ public class ChargingControlController extends LineageHealthFeature {
         // Set up charging control providers
         mDeadline = new Deadline(mChargingControl, mContext);
         mLimit = new Limit(mChargingControl, mContext);
+        mScheduledLimit = new ScheduledLimit(mChargingControl, mContext, mHandler,
+                this::updateChargeControl);
         mToggle = new Toggle(mChargingControl, mContext);
 
         mCurrentProvider = getProviderForMode(getMode());
@@ -135,7 +140,7 @@ public class ChargingControlController extends LineageHealthFeature {
         return migrateUnsupportedMode(mode);
     }
 
-    // A saved or overlaid timed mode is unusable without a real deadline provider.
+    // Migrate a mode only when neither deadline nor a tested limit scheduler exists.
     // Persist the fallback so future reads and the UI see the same effective mode.
     private int migrateUnsupportedMode(int mode) {
         if (isModeSupported(mode)) {
@@ -204,6 +209,9 @@ public class ChargingControlController extends LineageHealthFeature {
         } else if (mode == MODE_AUTO || mode == MODE_MANUAL) {
             if (mDeadline.isSupported()) {
                 return mDeadline;
+            }
+            if (mScheduledLimit.isSupported()) {
+                return mScheduledLimit;
             }
         }
 
@@ -307,7 +315,34 @@ public class ChargingControlController extends LineageHealthFeature {
         // Register setting observer
         registerSettings(MODE_URI, LIMIT_URI, ENABLED_URI, START_TIME_URI, TARGET_TIME_URI);
 
+        IntentFilter clockFilter = new IntentFilter();
+        clockFilter.addAction(Intent.ACTION_TIME_CHANGED);
+        clockFilter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
+        clockFilter.addAction(Intent.ACTION_DATE_CHANGED);
+        mClockReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                mHandler.post(() -> {
+                    mCurrentProvider.reset();
+                    updateChargeControl();
+                });
+            }
+        };
+        mContext.registerReceiver(mClockReceiver, clockFilter);
         handleSettingChange();
+    }
+
+    @Override
+    public void onDestroy() {
+        if (mClockReceiver != null) {
+            mContext.unregisterReceiver(mClockReceiver);
+            mClockReceiver = null;
+        }
+        unregisterAlarmReceiver();
+        if (mScheduledLimit != null) {
+            mScheduledLimit.close();
+        }
+        super.onDestroy();
     }
 
     public boolean isChargingModeSupported(int mode) {
@@ -483,7 +518,11 @@ public class ChargingControlController extends LineageHealthFeature {
             }
         } else if (mode == MODE_AUTO || mode == MODE_MANUAL) {
             ChargeTime chargeTime = getChargeTime();
-            if (chargeTime != null) {
+            if (chargeTime == null) {
+                // AUTO without an alarm must release an older holding threshold.
+                mCurrentProvider.reset();
+                mChargingNotification.cancel();
+            } else {
                 if (mCurrentProvider.update(mBatteryPct, chargeTime.getStartTime(),
                         chargeTime.getTargetTime(), mode)) {
                     mChargingNotification.post(chargeTime.getTargetTime(),
