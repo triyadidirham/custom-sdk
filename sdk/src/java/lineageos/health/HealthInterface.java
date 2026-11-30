@@ -177,6 +177,16 @@ public class HealthInterface {
         }
     }
 
+    /** Returns whether a mode has a usable charging control provider on this device. */
+    public boolean isModeSupported(int mode) {
+        try {
+            return checkService() && sService.isChargingControlModeSupported(mode);
+        } catch (RemoteException e) {
+            Log.e(TAG, "Unable to read charging control mode support", e);
+            return false;
+        }
+    }
+
     /**
      * Gets the charging control start time
      *

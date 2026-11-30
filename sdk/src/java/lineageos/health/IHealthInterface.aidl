@@ -31,4 +31,7 @@ interface IHealthInterface {
     int[] getSupportedFastChargeModes();
     int getFastChargeMode();
     boolean setFastChargeMode(int mode);
+
+    // Append new methods to preserve existing binder transaction numbers.
+    boolean isChargingControlModeSupported(int mode);
 }
